@@ -56,11 +56,9 @@
 			let aoPass, traaPass, transparentMesh;
 
 			const params = {
-				samples: 16,
-				distanceExponent: 1,
-				distanceFallOff: 1,
-				radius: 0.25,
-				scale: 0.5,
+				samples: 14,
+				radius: 0.5,
+				scale: 0.8,
 				thickness: 1,
 				aoOnly: false,
 				transparentOpacity: 0.3
@@ -139,9 +137,9 @@
 
 				// ao
 
-				aoPass = ao( prePassDepth, prePassNormal, camera ).toInspector( 'GTAO', ( inspectNode ) => inspectNode.r );
+				aoPass = ao( prePassDepth, prePassNormal, camera, prePassVelocity ).toInspector( 'GTAO', ( inspectNode ) => inspectNode.r );
 				aoPass.resolutionScale = 0.5; // running AO in half resolution is often sufficient
-				aoPass.useTemporalFiltering = true;
+				aoPass.temporalAccumulation = true; // accumulate AO over frames to remove half-res blue-noise
 
 				const aoPassOutput = aoPass.getTextureNode();
 
@@ -499,12 +497,12 @@
 
 				const gui = renderer.inspector.createParameters( 'Settings' );
 				gui.add( params, 'samples', 4, 32, 1 ).onChange( updateParameters );
-				gui.add( params, 'distanceExponent', 1, 2 ).onChange( updateParameters );
-				gui.add( params, 'distanceFallOff', 0.01, 1 ).onChange( updateParameters );
 				gui.add( params, 'radius', 0.1, 1 ).onChange( updateParameters );
 				gui.add( params, 'scale', 0.01, 1 ).onChange( updateParameters );
 				gui.add( params, 'thickness', 0.01, 2 ).onChange( updateParameters );
-				gui.add( aoPass, 'useTemporalFiltering' ).name( 'temporal filtering' );
+				gui.add( aoPass, 'jitter' ).name( 'jitter' );
+				gui.add( aoPass, 'temporalAccumulation' ).name( 'temporal accumulation' );
+				gui.add( aoPass.temporalAccumulationAlpha, 'value', 0.02, 1, 0.01 ).name( 'accumulation alpha' );
 				gui.add( transparentMesh, 'visible' ).name( 'show transparent mesh' );
 				gui.add( params, 'transparentOpacity', 0, 1, 0.01 ).name( 'transparent opacity' ).onChange( updateParameters );
 				gui.add( params, 'aoOnly' ).onChange( ( value ) => {
@@ -531,8 +529,6 @@
 			function updateParameters() {
 
 				aoPass.samples.value = params.samples;
-				aoPass.distanceExponent.value = params.distanceExponent;
-				aoPass.distanceFallOff.value = params.distanceFallOff;
 				aoPass.radius.value = params.radius;
 				aoPass.scale.value = params.scale;
 				aoPass.thickness.value = params.thickness;

@@ -1,11 +1,20 @@
-import { DataTexture, RenderTarget, RepeatWrapping, Vector2, Vector3, TempNode, QuadMesh, NodeMaterial, RendererUtils, RedFormat } from 'three/webgpu';
-import { reference, logarithmicDepthToViewZ, viewZToPerspectiveDepth, getNormalFromDepth, getScreenPosition, getViewPosition, nodeObject, Fn, float, NodeUpdateType, uv, uniform, Loop, vec2, vec3, vec4, int, dot, max, pow, abs, If, textureSize, sin, cos, PI, texture, passTexture, mat3, add, normalize, mul, cross, div, mix, acos, clamp } from 'three/tsl';
+import { RenderTarget, Vector2, TempNode, QuadMesh, NodeMaterial, RendererUtils, RedFormat, LinearFilter } from 'three/webgpu';
+import { reference, logarithmicDepthToViewZ, viewZToPerspectiveDepth, getNormalFromDepth, getScreenPosition, getViewPosition, nodeObject, Fn, float, NodeUpdateType, uv, uniform, Loop, vec2, vec3, vec4, int, dot, max, min, pow, abs, If, textureSize, sin, cos, PI, texture, passTexture, mat3, add, normalize, cross, mix, acos, clamp, fract } from 'three/tsl';
+import { generateBlueNoiseTexture } from '../../math/BlueNoise.js';
 
 const _quadMesh = /*@__PURE__*/ new QuadMesh();
 const _size = /*@__PURE__*/ new Vector2();
 
-// From Activision GTAO paper: https://www.activision.com/cdn/research/s2016_pbs_activision_occlusion.pptx
-const _temporalRotations = [ 60, 300, 180, 240, 120, 0 ];
+// R2 low-discrepancy sequence constants — the 2D generalization of the golden
+// ratio. Each frame the blue-noise samples are scrolled by `frameId ×` these, so
+// successive frames form a maximally-spread quasirandom sequence for the temporal
+// accumulator while every frame keeps its blue-noise spectrum. Using two distinct
+// irrationals (rather than the same golden ratio on both channels) keeps the
+// rotation/step-jitter pair jointly well distributed in 2D instead of marching
+// along one diagonal. (Roberts 2018, "The Unreasonable Effectiveness of
+// Quasirandom Sequences"; Wolfe 2017, "Animating Noise For Integration Over Time".)
+const _r2GoldenX = 0.7548776662466927; // 1 / plastic-number
+const _r2GoldenY = 0.5698402909980532; // 1 / plastic-number²
 
 let _rendererState;
 
@@ -49,8 +58,10 @@ class GTAONode extends TempNode {
 	 * @param {Node<float>} depthNode - A node that represents the scene's depth.
 	 * @param {?Node<vec3>} normalNode - A node that represents the scene's normals.
 	 * @param {Camera} camera - The camera the scene is rendered with.
+	 * @param {?Node<vec2>} velocityNode - A node that represents the scene's velocity.
+	 * Required to enable the temporal accumulation pass (see {@link GTAONode#temporalAccumulation}); omit to disable it.
 	 */
-	constructor( depthNode, normalNode, camera ) {
+	constructor( depthNode, normalNode, camera, velocityNode = null ) {
 
 		super( 'float' );
 
@@ -71,8 +82,17 @@ class GTAONode extends TempNode {
 		this.normalNode = normalNode;
 
 		/**
-		 * The resolution scale. By default the effect is rendered in full resolution
-		 * for best quality but a value of `0.5` should be sufficient for most scenes.
+		 * A node that represents the scene's velocity. Used by the temporal
+		 * accumulation pass to reproject the previous resolved AO. `null` disables
+		 * temporal accumulation (the pass degrades to a passthrough).
+		 *
+		 * @private
+		 * @type {?Node<vec2>}
+		 */
+		this._velocityNode = velocityNode;
+
+		/**
+		 * Render resolution as a fraction of the screen size (`1` = full, `0.5` = half).
 		 *
 		 * @type {number}
 		 * @default 1
@@ -96,6 +116,19 @@ class GTAONode extends TempNode {
 		 */
 		this._aoRenderTarget = new RenderTarget( 1, 1, { depthBuffer: false, format: RedFormat } );
 		this._aoRenderTarget.texture.name = 'GTAONode.AO';
+
+		// History + resolve targets for the temporal accumulation pass. LinearFilter
+		// so the reprojected history fetch (fractional UV) is bilinear, and so the
+		// output upsamples bilinearly to full-res instead of blocky nearest texels.
+		this._historyRenderTarget = new RenderTarget( 1, 1, { depthBuffer: false, format: RedFormat } );
+		this._historyRenderTarget.texture.name = 'GTAONode.History';
+		this._historyRenderTarget.texture.minFilter = LinearFilter;
+		this._historyRenderTarget.texture.magFilter = LinearFilter;
+
+		this._accumulationRenderTarget = new RenderTarget( 1, 1, { depthBuffer: false, format: RedFormat } );
+		this._accumulationRenderTarget.texture.name = 'GTAONode.Accumulation';
+		this._accumulationRenderTarget.texture.minFilter = LinearFilter;
+		this._accumulationRenderTarget.texture.magFilter = LinearFilter;
 
 		// uniforms
 
@@ -122,17 +155,18 @@ class GTAONode extends TempNode {
 		this.thickness = uniform( 1 );
 
 		/**
-		 * Another option to tweak the occlusion. The recommended range is
-		 * `[1,2]` for attenuating the AO.
+		 * @deprecated Since the switch to quadratic ray stepping with sphere falloff,
+		 * step distribution is fixed at `t²` and this uniform has no effect. Kept for
+		 * backward compatibility and will be removed in a future release.
 		 *
 		 * @type {UniformNode<float>}
 		 */
 		this.distanceExponent = uniform( 1 );
 
 		/**
-		 * The distance fall off value of the ambient occlusion.
-		 * A lower value leads to a larger AO effect. The value
-		 * should lie in the range `[0,1]`.
+		 * @deprecated Replaced by the sphere falloff `mix( max( h, sH ), h, (dist/radius)² )`,
+		 * which has no tunable parameter. Kept for backward compatibility and will be
+		 * removed in a future release.
 		 *
 		 * @type {UniformNode<float>}
 		 */
@@ -155,26 +189,51 @@ class GTAONode extends TempNode {
 		this.samples = uniform( 16 );
 
 		/**
-		 * Whether to use temporal filtering or not. Setting this property to
-		 * `true` requires the usage of `TRAANode`. This will help to reduce noise
-		 * although it introduces typical TAA artifacts like ghosting and temporal
-		 * instabilities.
-		 *
-		 * If setting this property to `false`, a manual denoise via `DenoiseNode`
-		 * might be required.
+		 * Whether to vary the sampling pattern per frame. When `true`, the blue-noise
+		 * samples are scrolled along the R2 quasirandom sequence each frame, so every
+		 * frame is a fresh, decorrelated realization for
+		 * {@link GTAONode#temporalAccumulation} (and/or an external `TRAANode`) to
+		 * average. When `false` the pattern is static.
 		 *
 		 * @type {boolean}
-		 * @default false
+		 * @default true
 		 */
-		this.useTemporalFiltering = false;
+		this.jitter = true;
 
 		/**
-		 * The node represents the internal noise texture used by the AO.
+		 * Whether to temporally accumulate the AO: each frame is blended with the
+		 * previous resolved frame reprojected through the velocity buffer, with stale
+		 * history (disocclusions / edges) rejected by clamping to the current frame's
+		 * local AO min/max. Pair with {@link GTAONode#jitter} so the
+		 * pattern varies per frame — otherwise there's nothing to average.
+		 *
+		 * When `false`, the AO pass writes the output directly and no accumulation
+		 * pass runs. Requires a velocity node to be supplied to the constructor.
+		 *
+		 * @type {boolean}
+		 */
+		this.temporalAccumulation = false;
+
+		/**
+		 * Current-frame blend weight for temporal accumulation when the reprojected
+		 * history is valid (range `(0, 1]`). Lower = smoother but slower to react,
+		 * higher = more responsive but noisier. `0.1` accumulates over ~10 frames.
+		 *
+		 * @type {UniformNode<float>}
+		 */
+		this.temporalAccumulationAlpha = uniform( 0.1 );
+
+		/**
+		 * Blue-noise texture sampled for the slice rotation and step jitter.
+		 * Generated by Ulichney's void-and-cluster method (see
+		 * {@link generateBlueNoiseTexture}); 64×64 two-channel, tileable. Channel
+		 * R drives the slice rotation, G drives the per-step phase jitter — both
+		 * read from a single texture fetch.
 		 *
 		 * @private
 		 * @type {TextureNode}
 		 */
-		this._noiseNode = texture( generateMagicSquareNoise() );
+		this._noiseNode = texture( generateBlueNoiseTexture( 64, 2 ) );
 
 		/**
 		 * Represents the projection matrix of the scene's camera.
@@ -209,12 +268,18 @@ class GTAONode extends TempNode {
 		this._cameraFar = reference( 'far', 'float', camera );
 
 		/**
-		 * Temporal direction that influences the rotation angle for each slice.
+		 * Per-frame golden-ratio scroll added to the blue-noise samples (R channel →
+		 * slice rotation, G channel → step jitter) while {@link GTAONode#jitter}
+		 * is enabled. Advancing along the R2 quasirandom sequence each frame gives the
+		 * temporal accumulation pass a fresh, maximally-decorrelated realization while
+		 * preserving each frame's blue-noise spectrum. Zero when temporal filtering is
+		 * off (the noise is then static). Computed on the CPU to stay precise at large
+		 * frame counts.
 		 *
 		 * @private
-		 * @type {UniformNode<float>}
+		 * @type {UniformNode<vec2>}
 		 */
-		this._temporalDirection = uniform( 0 );
+		this._jitterOffset = uniform( new Vector2() );
 
 		/**
 		 * The material that is used to render the effect.
@@ -225,13 +290,19 @@ class GTAONode extends TempNode {
 		this._material = new NodeMaterial();
 		this._material.name = 'GTAO';
 
+		this._accumulationMaterial = new NodeMaterial();
+		this._accumulationMaterial.name = 'GTAO.Accumulation';
+
 		/**
 		 * The result of the effect is represented as a separate texture node.
+		 * Points at the resolve target: the accumulation pass writes it when temporal
+		 * accumulation is on, otherwise the AO pass writes it directly. The binding is
+		 * fixed either way, so the `temporalAccumulation` toggle needs no recompile.
 		 *
 		 * @private
 		 * @type {PassTextureNode}
 		 */
-		this._textureNode = passTexture( this, this._aoRenderTarget.texture );
+		this._textureNode = passTexture( this, this._accumulationRenderTarget.texture );
 
 	}
 
@@ -254,11 +325,13 @@ class GTAONode extends TempNode {
 	 */
 	setSize( width, height ) {
 
-		width = Math.round( this.resolutionScale * width );
-		height = Math.round( this.resolutionScale * height );
+		const lowW = Math.max( 1, Math.round( this.resolutionScale * width ) );
+		const lowH = Math.max( 1, Math.round( this.resolutionScale * height ) );
 
-		this.resolution.value.set( width, height );
-		this._aoRenderTarget.setSize( width, height );
+		this.resolution.value.set( lowW, lowH );
+		this._aoRenderTarget.setSize( lowW, lowH );
+		this._historyRenderTarget.setSize( lowW, lowH );
+		this._accumulationRenderTarget.setSize( lowW, lowH );
 
 	}
 
@@ -275,15 +348,22 @@ class GTAONode extends TempNode {
 
 		// update temporal uniforms
 
-		if ( this.useTemporalFiltering === true ) {
+		if ( this.jitter === true ) {
 
 			const frameId = frame.frameId;
 
-			this._temporalDirection.value = _temporalRotations[ frameId % 6 ] / 360;
+			// Scroll the blue noise along the R2 sequence. Computed here in double
+			// precision and reduced mod 1, so it stays exact for any frameId (a
+			// shader-side `frameId × irrational` would lose its fraction at high
+			// frame counts).
+			this._jitterOffset.value.set(
+				( frameId * _r2GoldenX ) % 1,
+				( frameId * _r2GoldenY ) % 1
+			);
 
 		} else {
 
-			this._temporalDirection.value = 0;
+			this._jitterOffset.value.set( 0, 0 );
 
 		}
 
@@ -292,17 +372,42 @@ class GTAONode extends TempNode {
 		const size = renderer.getDrawingBufferSize( _size );
 		this.setSize( size.width, size.height );
 
-		_quadMesh.material = this._material;
-		_quadMesh.name = 'AO';
-
 		// clear
 
 		renderer.setClearColor( 0xffffff, 1 );
 
-		// ao
+		// AO horizon search. With temporal accumulation on, the AO is written to its
+		// own target and the accumulation pass resolves it into the output; with it
+		// off, the AO is written straight to the output target and the accumulation
+		// pass (and its history copy) is skipped.
+		const aoTarget = this.temporalAccumulation ? this._aoRenderTarget : this._accumulationRenderTarget;
 
-		renderer.setRenderTarget( this._aoRenderTarget );
+		_quadMesh.material = this._material;
+		_quadMesh.name = 'AO';
+		renderer.setRenderTarget( aoTarget );
 		_quadMesh.render( renderer );
+
+		// Temporal accumulation: reproject the previous resolved AO through the
+		// velocity buffer and blend it with the current raw AO, writing the resolve
+		// target (the node's output), then copy it into the history target for the
+		// next frame.
+		if ( this.temporalAccumulation ) {
+
+			if ( this._velocityNode === null && ! this._warnedNoVelocity ) {
+
+				console.warn( 'GTAONode: temporalAccumulation requires a velocityNode passed to the constructor.' );
+				this._warnedNoVelocity = true;
+
+			}
+
+			_quadMesh.material = this._accumulationMaterial;
+			_quadMesh.name = 'GTAO.Accumulation';
+			renderer.setRenderTarget( this._accumulationRenderTarget );
+			_quadMesh.render( renderer );
+
+			renderer.copyTextureToTexture( this._accumulationRenderTarget.texture, this._historyRenderTarget.texture );
+
+		}
 
 		// restore
 
@@ -320,9 +425,18 @@ class GTAONode extends TempNode {
 
 		const uvNode = uv();
 
+		const normalSourceNode = this.normalNode;
+		const fallbackDepthForNormal = this.depthNode.value;
+
+		// Bilinear depth sampling blends values across silhouette edges, producing
+		// phantom mid-depth values that corrupt the horizon search and cause visible
+		// banding at low AO radius. textureGather returns the same 2×2 footprint
+		// unblended, so we can take the min (nearest surface wins) without a separate
+		// downsample pass.
 		const sampleDepth = ( uv ) => {
 
-			const depth = this.depthNode.sample( uv ).r;
+			const g = this.depthNode.gather().sample( uv );
+			const depth = min( min( g.x, g.y ), min( g.z, g.w ) );
 
 			if ( builder.renderer.logarithmicDepthBuffer === true ) {
 
@@ -337,7 +451,9 @@ class GTAONode extends TempNode {
 		};
 
 		const sampleNoise = ( uv ) => this._noiseNode.sample( uv );
-		const sampleNormal = ( uv ) => ( this.normalNode !== null ) ? this.normalNode.sample( uv ).rgb.normalize() : getNormalFromDepth( uv, this.depthNode.value, this._cameraProjectionMatrixInverse );
+		const sampleNormal = ( uv ) => ( normalSourceNode !== null )
+			? normalSourceNode.sample( uv ).rgb.normalize()
+			: getNormalFromDepth( uv, fallbackDepthForNormal, this._cameraProjectionMatrixInverse );
 
 		const ao = Fn( () => {
 
@@ -350,13 +466,23 @@ class GTAONode extends TempNode {
 
 			const radiusToUse = this.radius;
 
+			// Tile the blue-noise texture across the screen at its native resolution.
 			const noiseResolution = textureSize( this._noiseNode, 0 );
-			let noiseUv = vec2( uvNode.x, uvNode.y.oneMinus() );
-			noiseUv = noiseUv.mul( this.resolution.div( noiseResolution ) );
+			const noiseUv = uvNode.mul( this.resolution.div( noiseResolution ) );
 
-			const noiseTexel = sampleNoise( noiseUv );
-			const randomVec = noiseTexel.xyz.mul( 2.0 ).sub( 1.0 );
-			const tangent = vec3( randomVec.xy, 0.0 ).normalize();
+			// R and G are independent blue-noise patterns generated with different
+			// seeds, so one fetch gives a decorrelated pair. `noise1` → slice
+			// rotation, `noise2` → per-step phase jitter. Each is scrolled per frame
+			// by its R2 golden-ratio offset (zero when temporal filtering is off), so
+			// successive frames are maximally decorrelated for the temporal
+			// accumulator while every frame keeps its blue-noise spectrum.
+			const noiseSample = sampleNoise( noiseUv );
+			const noise1 = fract( noiseSample.r.add( this._jitterOffset.x ) );
+			const noise2 = fract( noiseSample.g.add( this._jitterOffset.y ) );
+
+			// Random tangent direction from noise1, used to rotate the per-slice azimuth.
+			const tangentAngle = noise1.mul( PI ).mul( 2.0 );
+			const tangent = vec3( cos( tangentAngle ), sin( tangentAngle ), 0.0 );
 			const bitangent = vec3( tangent.y.mul( - 1.0 ), tangent.x, 0.0 );
 			const kernelMatrix = mat3( tangent, bitangent, vec3( 0.0, 0.0, 1.0 ) );
 
@@ -367,14 +493,18 @@ class GTAONode extends TempNode {
 
 			// Each iteration analyzes one vertical "slice" of the 3D space around the fragment.
 
+			// Per-step phase jitter for spatio-temporal decorrelation.
+			// (Activision GTAO slides 86, 92–93 "Noise Distribution".)
+			const stepJitter = noise2.toVar();
+
 			Loop( { start: int( 0 ), end: DIRECTIONS, type: 'int', condition: '<' }, ( { i } ) => {
 
-				const angle = float( i ).div( float( DIRECTIONS ) ).mul( PI ).add( this._temporalDirection ).toVar();
-				const sampleDir = vec4( cos( angle ), sin( angle ), 0., add( 0.5, mul( 0.5, noiseTexel.w ) ) );
-				sampleDir.xyz = normalize( kernelMatrix.mul( sampleDir.xyz ) );
+				const angle = float( i ).div( float( DIRECTIONS ) ).mul( PI ).toVar();
+				const sampleDir = vec3( cos( angle ), sin( angle ), 0 ).toVar();
+				sampleDir.assign( normalize( kernelMatrix.mul( sampleDir ) ) );
 
 				const viewDir = normalize( viewPosition.xyz.negate() ).toVar();
-				const sliceBitangent = normalize( cross( sampleDir.xyz, viewDir ) ).toVar();
+				const sliceBitangent = normalize( cross( sampleDir, viewDir ) ).toVar();
 				const sliceTangent = cross( sliceBitangent, viewDir ).toVar();
 
 				// Project the view normal onto the slice plane (remove component along sliceBitangent).
@@ -397,7 +527,11 @@ class GTAONode extends TempNode {
 
 				Loop( { end: STEPS, type: 'int', name: 'j', condition: '<' }, ( { j } ) => {
 
-					const sampleViewOffset = sampleDir.xyz.mul( radiusToUse ).mul( sampleDir.w ).mul( pow( div( float( j ).add( 1.0 ), float( STEPS ) ), this.distanceExponent ) );
+					// Quadratic step distribution ( sampleDist = t² ) concentrates samples in the
+					// near-field. (Blender's Eevee adaptation)
+					const t = float( j ).add( 1.0 ).add( stepJitter ).div( STEPS ).toVar();
+					const sampleDist = t.mul( t );
+					const sampleViewOffset = sampleDir.mul( radiusToUse ).mul( sampleDist );
 
 					// The loop marches in two opposite directions (x and y) along the slice's line to find the horizon on both sides.
 
@@ -407,11 +541,21 @@ class GTAONode extends TempNode {
 					const sampleDepthX = sampleDepth( sampleScreenPositionX ).toVar();
 					const sampleSceneViewPositionX = getViewPosition( sampleScreenPositionX, sampleDepthX, this._cameraProjectionMatrixInverse ).toVar();
 					const viewDeltaX = sampleSceneViewPositionX.sub( viewPosition ).toVar();
+					const lenX = viewDeltaX.length().toVar();
+
+					// Manual normalize guards against zero-length delta.
+					const sHX = dot( viewDir, viewDeltaX.div( max( lenX, float( 0.0001 ) ) ) );
+
+					// Sphere falloff: ( dist / radius )² fades the sample's horizon contribution
+					// back toward the prior horizon as it approaches the radius boundary.
+					// (squared variant of the paper's near-field attenuation;
+					// Activision GTAO paper, Section 4.3 "Bounding the sampling area")
+					const distFacX = clamp( lenX.div( radiusToUse ), 0, 1 );
+					const distFacSqX = distFacX.mul( distFacX );
 
 					If( abs( viewDeltaX.z ).lessThan( this.thickness ), () => {
 
-						const sampleCosHorizon = dot( viewDir, normalize( viewDeltaX ) );
-						cosHorizons.x.addAssign( max( 0, mul( sampleCosHorizon.sub( cosHorizons.x ), mix( 1.0, float( 2.0 ).div( float( j ).add( 2 ) ), this.distanceFallOff ) ) ) );
+						cosHorizons.x.assign( mix( max( cosHorizons.x, sHX ), cosHorizons.x, distFacSqX ) );
 
 					} );
 
@@ -421,11 +565,16 @@ class GTAONode extends TempNode {
 					const sampleDepthY = sampleDepth( sampleScreenPositionY ).toVar();
 					const sampleSceneViewPositionY = getViewPosition( sampleScreenPositionY, sampleDepthY, this._cameraProjectionMatrixInverse ).toVar();
 					const viewDeltaY = sampleSceneViewPositionY.sub( viewPosition ).toVar();
+					const lenY = viewDeltaY.length().toVar();
+
+					const sHY = dot( viewDir, viewDeltaY.div( max( lenY, float( 0.0001 ) ) ) );
+
+					const distFacY = clamp( lenY.div( radiusToUse ), 0, 1 );
+					const distFacSqY = distFacY.mul( distFacY );
 
 					If( abs( viewDeltaY.z ).lessThan( this.thickness ), () => {
 
-						const sampleCosHorizon = dot( viewDir, normalize( viewDeltaY ) );
-						cosHorizons.y.addAssign( max( 0, mul( sampleCosHorizon.sub( cosHorizons.y ), mix( 1.0, float( 2.0 ).div( float( j ).add( 2 ) ), this.distanceFallOff ) ) ) );
+						cosHorizons.y.assign( mix( max( cosHorizons.y, sHY ), cosHorizons.y, distFacSqY ) );
 
 					} );
 
@@ -462,7 +611,71 @@ class GTAONode extends TempNode {
 		this._material.fragmentNode = ao().context( builder.getSharedContext() );
 		this._material.needsUpdate = true;
 
+		// ─── Temporal accumulation ─────────────────────────────────────────────
 		//
+		// Velocity-reprojected accumulation of the raw AO. Each frame blends the
+		// current AO with the previous resolved frame sampled at the reprojected UV;
+		// the reprojected history is clamped to the current frame's local 3×3 AO
+		// min/max so stale values at disocclusions / edges are rejected rather than
+		// ghosting. Averaging the per-frame realizations (fresh each frame when
+		// `jitter` scrolls the blue noise) drives the blue-noise
+		// variance toward zero. Reprojection convention matches `TRAANode`:
+		// offsetUV = velocity.xy * ( 0.5, -0.5 ), historyUV = uv - offsetUV.
+
+		const aoTextureNode = texture( this._aoRenderTarget.texture );
+		const historyTextureNode = texture( this._historyRenderTarget.texture );
+
+		const temporal = Fn( () => {
+
+			// Sky pixels short-circuit. Single sample is sufficient here — the
+			// gather + min used by sampleDepth() is only needed in the horizon
+			// search where silhouette blending would corrupt the result.
+			this.depthNode.sample( uvNode ).greaterThanEqual( 1.0 ).discard();
+
+			const current = aoTextureNode.sample( uvNode ).r.toVar();
+
+			// Local AO min/max over a 3×3 neighborhood — the clamp window for history.
+			const texelSize = vec2( 1 ).div( this.resolution ).toVar();
+			const aoMin = current.toVar();
+			const aoMax = current.toVar();
+
+			for ( let dy = - 1; dy <= 1; dy ++ ) {
+
+				for ( let dx = - 1; dx <= 1; dx ++ ) {
+
+					if ( dx === 0 && dy === 0 ) continue;
+
+					const s = aoTextureNode.sample( uvNode.add( vec2( dx, dy ).mul( texelSize ) ) ).r;
+					aoMin.assign( min( aoMin, s ) );
+					aoMax.assign( max( aoMax, s ) );
+
+				}
+
+			}
+
+			// Reproject through velocity (NDC → UV with Y flip). Without a velocity
+			// node, assume zero motion (the pass is forced to passthrough anyway).
+			const offsetUV = ( this._velocityNode !== null )
+				? this._velocityNode.sample( uvNode ).xy.mul( vec2( 0.5, - 0.5 ) )
+				: vec2( 0 );
+			const historyUV = uvNode.sub( offsetUV ).toVar();
+
+			// Clamp reprojected history into the current local AO range (ghost reject).
+			const history = clamp( historyTextureNode.sample( historyUV ).r, aoMin, aoMax );
+
+			// History only valid where the reprojected UV stays on screen.
+			const validUV = historyUV.greaterThanEqual( 0 ).all().and( historyUV.lessThanEqual( 1 ).all() );
+
+			// Current-frame weight: temporalAccumulationAlpha while accumulating, 1
+			// (pure current) when the reprojected history is off-screen.
+			const alpha = validUV.select( this.temporalAccumulationAlpha, float( 1 ) );
+
+			return vec4( mix( history, current, alpha ), 0, 0, 1 );
+
+		} );
+
+		this._accumulationMaterial.fragmentNode = temporal().context( builder.getSharedContext() );
+		this._accumulationMaterial.needsUpdate = true;
 
 		return this._textureNode;
 
@@ -475,110 +688,17 @@ class GTAONode extends TempNode {
 	dispose() {
 
 		this._aoRenderTarget.dispose();
+		this._historyRenderTarget.dispose();
+		this._accumulationRenderTarget.dispose();
 
 		this._material.dispose();
+		this._accumulationMaterial.dispose();
 
 	}
 
 }
 
 export default GTAONode;
-
-/**
- * Generates the AO's noise texture for the given size.
- *
- * @param {number} [size=5] - The noise size.
- * @return {DataTexture} The generated noise texture.
- */
-function generateMagicSquareNoise( size = 5 ) {
-
-	const noiseSize = Math.floor( size ) % 2 === 0 ? Math.floor( size ) + 1 : Math.floor( size );
-	const magicSquare = generateMagicSquare( noiseSize );
-	const noiseSquareSize = magicSquare.length;
-	const data = new Uint8Array( noiseSquareSize * 4 );
-
-	for ( let inx = 0; inx < noiseSquareSize; ++ inx ) {
-
-		const iAng = magicSquare[ inx ];
-		const angle = ( 2 * Math.PI * iAng ) / noiseSquareSize;
-		const randomVec = new Vector3(
-			Math.cos( angle ),
-			Math.sin( angle ),
-			0
-		).normalize();
-		data[ inx * 4 ] = ( randomVec.x * 0.5 + 0.5 ) * 255;
-		data[ inx * 4 + 1 ] = ( randomVec.y * 0.5 + 0.5 ) * 255;
-		data[ inx * 4 + 2 ] = 127;
-		data[ inx * 4 + 3 ] = 255;
-
-	}
-
-	const noiseTexture = new DataTexture( data, noiseSize, noiseSize );
-	noiseTexture.wrapS = RepeatWrapping;
-	noiseTexture.wrapT = RepeatWrapping;
-	noiseTexture.needsUpdate = true;
-
-	return noiseTexture;
-
-}
-
-/**
- * Computes an array of magic square values required to generate the noise texture.
- *
- * @param {number} size - The noise size.
- * @return {Array<number>} The magic square values.
- */
-function generateMagicSquare( size ) {
-
-	const noiseSize = Math.floor( size ) % 2 === 0 ? Math.floor( size ) + 1 : Math.floor( size );
-	const noiseSquareSize = noiseSize * noiseSize;
-	const magicSquare = Array( noiseSquareSize ).fill( 0 );
-	let i = Math.floor( noiseSize / 2 );
-	let j = noiseSize - 1;
-
-	for ( let num = 1; num <= noiseSquareSize; ) {
-
-		if ( i === - 1 && j === noiseSize ) {
-
-			j = noiseSize - 2;
-			i = 0;
-
-		} else {
-
-			if ( j === noiseSize ) {
-
-				j = 0;
-
-			}
-
-			if ( i < 0 ) {
-
-				i = noiseSize - 1;
-
-			}
-
-		}
-
-		if ( magicSquare[ i * noiseSize + j ] !== 0 ) {
-
-			j -= 2;
-			i ++;
-			continue;
-
-		} else {
-
-			magicSquare[ i * noiseSize + j ] = num ++;
-
-		}
-
-		j ++;
-		i --;
-
-	}
-
-	return magicSquare;
-
-}
 
 /**
  * TSL function for creating a Ground Truth Ambient Occlusion (GTAO) effect.
@@ -588,6 +708,8 @@ function generateMagicSquare( size ) {
  * @param {Node<float>} depthNode - A node that represents the scene's depth.
  * @param {?Node<vec3>} normalNode - A node that represents the scene's normals.
  * @param {Camera} camera - The camera the scene is rendered with.
+ * @param {?Node<vec2>} velocityNode - A node that represents the scene's velocity.
+ * Required to enable temporal accumulation of the AO; omit to disable it.
  * @returns {GTAONode}
  */
-export const ao = ( depthNode, normalNode, camera ) => new GTAONode( nodeObject( depthNode ), nodeObject( normalNode ), camera );
+export const ao = ( depthNode, normalNode, camera, velocityNode = null ) => new GTAONode( nodeObject( depthNode ), nodeObject( normalNode ), camera, velocityNode !== null ? nodeObject( velocityNode ) : null );
